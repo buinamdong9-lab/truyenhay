@@ -1,0 +1,80 @@
+name: Publish verified reader
+run-name: Reader ${{ inputs.release }}
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        required: true
+        type: string
+      digest:
+        required: true
+        type: string
+permissions: {}
+concurrency:
+  group: reader-pages-production
+  cancel-in-progress: false
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify release archive
+        env:
+          TICKET: ${{ secrets[format('NP_PAGES_{0}', inputs.release)] }}
+          DIGEST: ${{ inputs.digest }}
+        shell: python
+        run: |
+          import hashlib, json, os, pathlib, tarfile, urllib.request
+          url = json.loads(os.environ['TICKET'])['archive']
+          with urllib.request.urlopen(url, timeout=60) as src:
+              data = src.read(100_000_001)
+          if len(data) > 100_000_000 or hashlib.sha256(data).hexdigest() != os.environ['DIGEST']:
+              raise ValueError('Release checksum mismatch')
+          pathlib.Path('public.tar.gz').write_bytes(data)
+          with tarfile.open('public.tar.gz') as archive:
+              members = archive.getmembers()
+              if any(not m.isfile() or pathlib.PurePosixPath(m.name).is_absolute() or '..' in pathlib.PurePosixPath(m.name).parts for m in members) or sum(m.size for m in members) > 500_000_000:
+                  raise ValueError('Unexpected archive member')
+              archive.extractall('site', filter='data')
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+          retention-days: 1
+  activate:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - name: Check desktop permission and private withdrawal ledger
+        env:
+          TICKET: ${{ secrets[format('NP_PAGES_{0}', inputs.release)] }}
+          DIGEST: ${{ inputs.digest }}
+        shell: python
+        run: |
+          import json, os, time, urllib.error, urllib.request, xml.etree.ElementTree as ET
+          ticket = json.loads(os.environ['TICKET'])
+          for _ in range(60):
+              try:
+                  with urllib.request.urlopen(ticket['permit'], timeout=10) as reply:
+                      if reply.read(100).decode() != os.environ['DIGEST']:
+                          raise ValueError('Invalid activation permit')
+                  break
+              except urllib.error.HTTPError as err:
+                  if err.code != 404:
+                      raise
+                  time.sleep(3)
+          else:
+              raise RuntimeError('Activation permit expired')
+          with urllib.request.urlopen(ticket['ledger'], timeout=15) as reply:
+              listing = ET.fromstring(reply.read(100000))
+          if listing.findtext('{*}KeyCount') != '0':
+              raise RuntimeError('Withdrawal ledger changed. Reconcile before publishing.')
+      - id: deploy
+        uses: actions/deploy-pages@v4
+
